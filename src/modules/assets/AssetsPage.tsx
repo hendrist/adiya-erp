@@ -6,7 +6,7 @@ import { Badge, Card } from '@/components/ui/Common';
 import type { AssetCategory } from '@/types/erp';
 
 export const AssetsPage: React.FC = () => {
-  const { state, currentUser, activePeriod, isPeriodClosed, addFixedAsset, runMonthlyDepreciation } = useErp();
+  const { state, isOwnerOrSuper, activePeriod, isPeriodClosed, addFixedAsset, runMonthlyDepreciation } = useErp();
 
   const [assetCode, setAssetCode] = useState('');
   const [name, setName] = useState('');
@@ -64,7 +64,7 @@ export const AssetsPage: React.FC = () => {
             Kelola mesin, komputer, rak, dan peralatan dengan perhitungan penyusutan bulanan otomatis.
           </p>
         </div>
-        {currentUser.role === 'owner' && (
+        {isOwnerOrSuper && (
           <button
             onClick={handleRunDepreciation}
             disabled={isPeriodClosed || alreadyDepreciated}
@@ -117,7 +117,7 @@ export const AssetsPage: React.FC = () => {
         </Card>
 
         <Card title="Tambah Aset Tetap" subtitle="Khusus Owner">
-          {currentUser.role !== 'owner' ? (
+          {!isOwnerOrSuper ? (
             <p className="text-xs text-amber-700 bg-amber-50 p-3 rounded-lg">
               Hanya Owner yang dapat menambah aset tetap atau menjalankan penyusutan bulanan.
             </p>

@@ -7,7 +7,7 @@ import { Badge, Card } from '@/components/ui/Common';
 import type { JournalEntryType, JournalLine } from '@/types/erp';
 
 export const LedgerPage: React.FC = () => {
-  const { state, currentUser, activePeriod, isPeriodClosed, postManualJournal } = useErp();
+  const { state, isOwnerOrSuper, activePeriod, isPeriodClosed, postManualJournal } = useErp();
   const [tab, setTab] = useState<'ledger' | 'worksheet' | 'manual'>('ledger');
   const [selectedAccCode, setSelectedAccCode] = useState<string>('ALL');
 
@@ -229,7 +229,7 @@ export const LedgerPage: React.FC = () => {
 
       {tab === 'manual' && (
         <Card title="Input Jurnal Penyesuaian / Prive / Manual" subtitle="Validasi otomatis: Total Debit wajib sama dengan Total Kredit">
-          {currentUser.role !== 'owner' && entryType !== 'standard' ? (
+          {!isOwnerOrSuper && entryType !== 'standard' ? (
             <p className="text-xs text-amber-700 bg-amber-50 p-3 rounded-lg">
               Hanya Owner yang dapat memposting Jurnal Penyesuaian akhir bulan.
             </p>

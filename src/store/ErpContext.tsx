@@ -1,9 +1,16 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, signInWithEmailAndPassword, signOut } from 'firebase/auth';
-import { collection, doc, getDoc, getDocs, runTransaction, setDoc } from 'firebase/firestore';
-import { auth, db, isFirebaseConfigured } from '@/lib/firebase';
+import React, { createContext, useContext, useEffect, useState } from 'react';
+import { initializeApp, getApps, deleteApp } from 'firebase/app';
+import {
+  createUserWithEmailAndPassword,
+  getAuth,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signOut,
+} from 'firebase/auth';
+import { collection, doc, getDoc, getDocs, setDoc, updateDoc } from 'firebase/firestore';
+import { auth, db, firebaseConfig, isFirebaseConfigured } from '@/lib/firebase';
 import { buildJournalEntry } from '@/lib/accounting';
-import { createInitialSeedState, type ErpDatabaseState } from '@/lib/seed';
+import { createEmptyState, createInitialSeedState, type ErpDatabaseState } from '@/lib/seed';
 import { generateId, toPcs } from '@/lib/formatters';
 import type {
   Account,
@@ -14,6 +21,7 @@ import type {
   JournalEntry,
   JournalEntryType,
   JournalLine,
+  LocalAuthUser,
   PaymentChannel,
   Product,
   ProductionBatch,
@@ -25,18 +33,46 @@ import type {
   UserRole,
 } from '@/types/erp';
 
-const STORAGE_KEY = 'adiya_erp_state_v1';
+const STORAGE_KEY = 'adiya_erp_state_v2';
+const USERS_STORAGE_KEY = 'adiya_erp_users_v1';
+const SESSION_STORAGE_KEY = 'adiya_erp_session_uid_v1';
+
+const DEFAULT_LOCAL_USERS: LocalAuthUser[] = [
+  {
+    uid: 'su_adiya_01',
+    email: 'owner@adiya.id',
+    fullName: 'Super User Adiya Store',
+    role: 'super_user',
+    isActive: true,
+    password: 'AdiyaOwner2026!',
+    createdAt: '2026-12-01T00:00:00Z',
+  },
+];
 
 interface ErpContextValue {
   state: ErpDatabaseState;
-  currentUser: UserProfile;
+  currentUser: UserProfile | null;
+  authLoading: boolean;
   isFirebaseMode: boolean;
+  isOwnerOrSuper: boolean;
+  isSuperUser: boolean;
+  usersList: UserProfile[];
   activePeriod: AccountingPeriod;
   isPeriodClosed: boolean;
-  switchDemoRole: (role: UserRole) => void;
-  loginFirebase: (email: string, pass: string) => Promise<void>;
-  logoutFirebase: () => Promise<void>;
-  resetDemoData: () => void;
+  // Auth & User Management
+  login: (email: string, password: string) => Promise<void>;
+  logout: () => Promise<void>;
+  createUser: (params: {
+    fullName: string;
+    email: string;
+    password: string;
+    role: UserRole;
+  }) => Promise<void>;
+  toggleUserActive: (uid: string) => Promise<void>;
+  updateUserRole: (uid: string, role: UserRole) => Promise<void>;
+  // Data lifecycle (Super User)
+  clearAllData: () => void;
+  loadSimulationData: () => void;
   // Master Data
   addAccount: (acc: Omit<Account, 'id'>) => void;
   addProduct: (prod: Omit<Product, 'id'>) => void;
@@ -98,9 +134,11 @@ interface ErpContextValue {
   createStockOpnameDraft: (opnameDate: string, actualMap: Record<string, number>) => void;
   approveStockOpname: (opnameId: string) => void;
   // Fixed Assets & Depreciation
-  addFixedAsset: (asset: Omit<FixedAsset, 'id' | 'monthlyDepreciation' | 'accumulatedDepreciation' | 'status'>) => void;
+  addFixedAsset: (
+    asset: Omit<FixedAsset, 'id' | 'monthlyDepreciation' | 'accumulatedDepreciation' | 'status'>
+  ) => void;
   runMonthlyDepreciation: () => void;
-  // Ledger & Period Closing (Owner Only)
+  // Ledger & Period Closing
   postManualJournal: (params: {
     entryDate: string;
     entryType: JournalEntryType;
@@ -121,11 +159,30 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {
       // ignore corrupted local storage
     }
-    return createInitialSeedState();
+    return createEmptyState();
   });
 
-  const [demoRole, setDemoRole] = useState<UserRole>('owner');
+  const [localUsers, setLocalUsers] = useState<LocalAuthUser[]>(() => {
+    try {
+      const saved = localStorage.getItem(USERS_STORAGE_KEY);
+      if (saved) return JSON.parse(saved) as LocalAuthUser[];
+    } catch {
+      // ignore
+    }
+    return DEFAULT_LOCAL_USERS;
+  });
+
+  const [localSessionUid, setLocalSessionUid] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(SESSION_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  });
+
   const [firebaseUser, setFirebaseUser] = useState<UserProfile | null>(null);
+  const [firebaseUsersList, setFirebaseUsersList] = useState<UserProfile[]>([]);
+  const [authLoading, setAuthLoading] = useState<boolean>(isFirebaseConfigured);
 
   useEffect(() => {
     try {
@@ -136,62 +193,102 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [state]);
 
   useEffect(() => {
-    if (!isFirebaseConfigured || !auth || !db) return;
+    try {
+      localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(localUsers));
+    } catch {
+      // ignore
+    }
+  }, [localUsers]);
+
+  useEffect(() => {
+    if (!isFirebaseConfigured || !auth || !db) {
+      setAuthLoading(false);
+      return;
+    }
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      if (!fbUser) {
-        setFirebaseUser(null);
-        return;
-      }
-      const userSnap = await getDoc(doc(db!, 'users', fbUser.uid));
-      if (userSnap.exists()) {
-        setFirebaseUser(userSnap.data() as UserProfile);
-      } else {
-        setFirebaseUser({
-          uid: fbUser.uid,
-          email: fbUser.email ?? '',
-          fullName: fbUser.displayName ?? 'Pengguna Adiya Store',
-          role: 'staff',
-          isActive: true,
-          createdAt: new Date().toISOString(),
-        });
+      try {
+        if (!fbUser) {
+          setFirebaseUser(null);
+          setFirebaseUsersList([]);
+          setAuthLoading(false);
+          return;
+        }
+        const userRef = doc(db!, 'users', fbUser.uid);
+        const userSnap = await getDoc(userRef);
+        let profile: UserProfile;
+        if (userSnap.exists()) {
+          profile = userSnap.data() as UserProfile;
+        } else {
+          // First user bootstrap or fallback staff profile
+          const allSnap = await getDocs(collection(db!, 'users'));
+          const isFirstUser = allSnap.empty;
+          profile = {
+            uid: fbUser.uid,
+            email: fbUser.email ?? '',
+            fullName: fbUser.displayName ?? (isFirstUser ? 'Super User Adiya Store' : 'Pengguna Adiya Store'),
+            role: isFirstUser ? 'super_user' : 'staff',
+            isActive: true,
+            createdAt: new Date().toISOString(),
+          };
+          await setDoc(userRef, profile);
+        }
+        if (!profile.isActive) {
+          await signOut(auth!);
+          setFirebaseUser(null);
+        } else {
+          setFirebaseUser(profile);
+          if (profile.role === 'super_user' || profile.role === 'owner') {
+            const allUsersSnap = await getDocs(collection(db!, 'users'));
+            setFirebaseUsersList(allUsersSnap.docs.map((d) => d.data() as UserProfile));
+          }
+        }
+      } catch (err) {
+        console.error('Auth listener error:', err);
+      } finally {
+        setAuthLoading(false);
       }
     });
     return () => unsub();
   }, []);
 
-  const currentUser: UserProfile = useMemo(() => {
-    if (isFirebaseConfigured && firebaseUser) return firebaseUser;
-    return demoRole === 'owner'
-      ? {
-          uid: 'owner_demo',
-          email: 'owner@adiyastore.id',
-          fullName: 'Ibu Adiya (Owner)',
-          role: 'owner',
-          isActive: true,
-          createdAt: '2026-12-01T00:00:00Z',
-        }
-      : {
-          uid: 'staff_demo',
-          email: 'staf@adiyastore.id',
-          fullName: 'Rina (Staf Operasional)',
-          role: 'staff',
-          isActive: true,
-          createdAt: '2026-12-01T00:00:00Z',
-        };
-  }, [demoRole, firebaseUser]);
+  const currentUser: UserProfile | null = isFirebaseConfigured
+    ? firebaseUser
+    : localUsers.find((u) => u.uid === localSessionUid && u.isActive) ?? null;
+
+  const isSuperUser = currentUser?.role === 'super_user';
+  const isOwnerOrSuper = currentUser?.role === 'super_user' || currentUser?.role === 'owner';
+
+  const usersList: UserProfile[] = isFirebaseConfigured
+    ? firebaseUsersList
+    : localUsers.map(({ password: _pw, ...rest }) => rest);
 
   const activePeriod = state.periods[0];
   const isPeriodClosed = activePeriod.status === 'closed';
 
+  const assertAuthenticated = (): UserProfile => {
+    if (!currentUser) throw new Error('Silakan login terlebih dahulu.');
+    return currentUser;
+  };
+
   const assertPeriodOpen = () => {
     if (isPeriodClosed) {
-      throw new Error(`Periode ${activePeriod.label} sudah ditutup (locked). Buka kembali oleh Owner untuk mengubah transaksi.`);
+      throw new Error(
+        `Periode ${activePeriod.label} sudah ditutup (locked). Buka kembali oleh Owner/Super User untuk mengubah transaksi.`
+      );
     }
   };
 
-  const assertOwner = (actionName: string) => {
-    if (currentUser.role !== 'owner') {
-      throw new Error(`Akses ditolak: Hanya Owner yang dapat melakukan ${actionName}.`);
+  const assertOwnerOrSuper = (actionName: string) => {
+    const u = assertAuthenticated();
+    if (u.role !== 'owner' && u.role !== 'super_user') {
+      throw new Error(`Akses ditolak: Hanya Owner atau Super User yang dapat melakukan ${actionName}.`);
+    }
+  };
+
+  const assertSuperUser = (actionName: string) => {
+    const u = assertAuthenticated();
+    if (u.role !== 'super_user') {
+      throw new Error(`Akses ditolak: Hanya Super User yang dapat melakukan ${actionName}.`);
     }
   };
 
@@ -211,7 +308,6 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return `JRN-${activePeriod.periodCode.replace('-', '')}-${String(seq).padStart(4, '0')}`;
   };
 
-  // Sync helper for Firebase if configured
   const syncDocToFirestore = async (colName: string, id: string, data: unknown) => {
     if (!isFirebaseConfigured || !db) return;
     try {
@@ -221,25 +317,134 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const switchDemoRole = (role: UserRole) => setDemoRole(role);
+  const login = async (email: string, password: string) => {
+    const normalizedEmail = email.trim().toLowerCase();
+    if (isFirebaseConfigured && auth) {
+      const cred = await signInWithEmailAndPassword(auth, normalizedEmail, password);
+      if (db) {
+        const snap = await getDoc(doc(db, 'users', cred.user.uid));
+        if (snap.exists() && !(snap.data() as UserProfile).isActive) {
+          await signOut(auth);
+          throw new Error('Akun Anda dinonaktifkan. Hubungi Super User.');
+        }
+      }
+      return;
+    }
 
-  const loginFirebase = async (email: string, pass: string) => {
-    if (!auth) throw new Error('Firebase belum dikonfigurasi.');
-    await signInWithEmailAndPassword(auth, email, pass);
+    const found = localUsers.find((u) => u.email.toLowerCase() === normalizedEmail);
+    if (!found || found.password !== password) {
+      throw new Error('Email atau kata sandi salah.');
+    }
+    if (!found.isActive) {
+      throw new Error('Akun Anda dinonaktifkan. Hubungi Super User.');
+    }
+    localStorage.setItem(SESSION_STORAGE_KEY, found.uid);
+    setLocalSessionUid(found.uid);
   };
 
-  const logoutFirebase = async () => {
-    if (!auth) return;
-    await signOut(auth);
+  const logout = async () => {
+    if (isFirebaseConfigured && auth) {
+      await signOut(auth);
+      setFirebaseUser(null);
+    } else {
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+      setLocalSessionUid(null);
+    }
   };
 
-  const resetDemoData = () => {
-    const fresh = createInitialSeedState();
-    setState(fresh);
+  const createUser: ErpContextValue['createUser'] = async ({ fullName, email, password, role }) => {
+    assertSuperUser('menambah pengguna baru');
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!fullName.trim() || !normalizedEmail || password.length < 6) {
+      throw new Error('Nama, email valid, dan kata sandi minimal 6 karakter wajib diisi.');
+    }
+
+    if (isFirebaseConfigured && db) {
+      const appName = 'SecondaryAuth_' + Date.now();
+      const existing = getApps().find((a) => a.name === appName);
+      const secApp = existing ?? initializeApp(firebaseConfig, appName);
+      try {
+        const secAuth = getAuth(secApp);
+        const cred = await createUserWithEmailAndPassword(secAuth, normalizedEmail, password);
+        const profile: UserProfile = {
+          uid: cred.user.uid,
+          email: normalizedEmail,
+          fullName: fullName.trim(),
+          role,
+          isActive: true,
+          createdAt: new Date().toISOString(),
+        };
+        await setDoc(doc(db, 'users', cred.user.uid), profile);
+        await signOut(secAuth);
+        setFirebaseUsersList((prev) => [...prev, profile]);
+      } finally {
+        await deleteApp(secApp);
+      }
+      return;
+    }
+
+    if (localUsers.some((u) => u.email.toLowerCase() === normalizedEmail)) {
+      throw new Error(`Email ${normalizedEmail} sudah terdaftar.`);
+    }
+    const newUser: LocalAuthUser = {
+      uid: generateId('usr'),
+      email: normalizedEmail,
+      fullName: fullName.trim(),
+      role,
+      isActive: true,
+      password,
+      createdAt: new Date().toISOString(),
+    };
+    setLocalUsers((prev) => [...prev, newUser]);
+  };
+
+  const toggleUserActive = async (uid: string) => {
+    assertSuperUser('mengubah status aktif pengguna');
+    if (uid === currentUser?.uid) {
+      throw new Error('Tidak dapat menonaktifkan akun Anda sendiri.');
+    }
+    if (isFirebaseConfigured && db) {
+      const target = firebaseUsersList.find((u) => u.uid === uid);
+      if (!target) return;
+      const nextActive = !target.isActive;
+      await updateDoc(doc(db, 'users', uid), { isActive: nextActive });
+      setFirebaseUsersList((prev) =>
+        prev.map((u) => (u.uid === uid ? { ...u, isActive: nextActive } : u))
+      );
+      return;
+    }
+    setLocalUsers((prev) =>
+      prev.map((u) => (u.uid === uid ? { ...u, isActive: !u.isActive } : u))
+    );
+  };
+
+  const updateUserRole = async (uid: string, role: UserRole) => {
+    assertSuperUser('mengubah role pengguna');
+    if (uid === currentUser?.uid) {
+      throw new Error('Tidak dapat mengubah role akun Anda sendiri.');
+    }
+    if (isFirebaseConfigured && db) {
+      await updateDoc(doc(db, 'users', uid), { role });
+      setFirebaseUsersList((prev) =>
+        prev.map((u) => (u.uid === uid ? { ...u, role } : u))
+      );
+      return;
+    }
+    setLocalUsers((prev) => prev.map((u) => (u.uid === uid ? { ...u, role } : u)));
+  };
+
+  const clearAllData = () => {
+    assertSuperUser('mengosongkan seluruh data transaksi');
+    setState(createEmptyState());
+  };
+
+  const loadSimulationData = () => {
+    assertSuperUser('memuat data simulasi');
+    setState(createInitialSeedState());
   };
 
   const addAccount = (acc: Omit<Account, 'id'>) => {
-    assertOwner('menambah akun CoA');
+    assertOwnerOrSuper('menambah akun CoA');
     if (state.accounts.some((a) => a.code === acc.code)) {
       throw new Error(`Kode akun ${acc.code} sudah ada.`);
     }
@@ -252,24 +457,28 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addProduct = (prod: Omit<Product, 'id'>) => {
+    assertAuthenticated();
     const newProd: Product = { ...prod, id: generateId('prod') };
     setState((prev) => ({ ...prev, products: [...prev.products, newProd] }));
     void syncDocToFirestore('products', newProd.id, newProd);
   };
 
   const addContact = (contact: Omit<Contact, 'id'>) => {
+    assertAuthenticated();
     const newContact: Contact = { ...contact, id: generateId('cnt') };
     setState((prev) => ({ ...prev, contacts: [...prev.contacts, newContact] }));
     void syncDocToFirestore('contacts', newContact.id, newContact);
   };
 
   const addPaymentChannel = (ch: Omit<PaymentChannel, 'id'>) => {
+    assertAuthenticated();
     const newCh: PaymentChannel = { ...ch, id: generateId('ch') };
     setState((prev) => ({ ...prev, paymentChannels: [...prev.paymentChannels, newCh] }));
     void syncDocToFirestore('payment_channels', newCh.id, newCh);
   };
 
   const createSalesOrder: ErpContextValue['createSalesOrder'] = (params) => {
+    const u = assertAuthenticated();
     assertPeriodOpen();
     const customer = state.contacts.find((c) => c.id === params.customerId);
     if (!customer) throw new Error('Pelanggan tidak ditemukan.');
@@ -317,11 +526,13 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           makeLine(channel.coaAccountCode, params.dpAmount, 0, `DP masuk ${channel.name}`),
           makeLine('2102', 0, params.dpAmount, `Uang muka PO ${orderNo}`),
         ],
-        createdBy: currentUser.uid,
+        createdBy: u.uid,
       });
     } else {
       if (foundVariant.currentStockPcs < qtyPcs) {
-        throw new Error(`Stok ${foundVariant.sku} tidak cukup (sisa ${foundVariant.currentStockPcs} pcs, butuh ${qtyPcs} pcs).`);
+        throw new Error(
+          `Stok ${foundVariant.sku} tidak cukup (sisa ${foundVariant.currentStockPcs} pcs, butuh ${qtyPcs} pcs).`
+        );
       }
       paidAmount = params.isCashPaid ? totalAmount : 0;
       status = params.isCashPaid ? 'paid' : 'fulfilled';
@@ -350,7 +561,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         sourceId: orderId,
         description: `Penjualan ${orderNo} - ${customer.name}`,
         lines,
-        createdBy: currentUser.uid,
+        createdBy: u.uid,
       });
     }
 
@@ -432,6 +643,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const fulfillPreOrder = (orderId: string) => {
+    const u = assertAuthenticated();
     assertPeriodOpen();
     const order = state.salesOrders.find((o) => o.id === orderId);
     if (!order || order.status !== 'dp_received') {
@@ -470,7 +682,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       sourceId: order.id,
       description: `Pemenuhan PO ${order.orderNo} (${order.customerName}) - Pengakuan Pendapatan`,
       lines,
-      createdBy: currentUser.uid,
+      createdBy: u.uid,
     });
 
     setState((prev) => ({
@@ -512,6 +724,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const createPurchaseOrder: ErpContextValue['createPurchaseOrder'] = (params) => {
+    const u = assertAuthenticated();
     assertPeriodOpen();
     const vendor = state.contacts.find((c) => c.id === params.vendorId);
     if (!vendor) throw new Error('Vendor tidak ditemukan.');
@@ -535,9 +748,14 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       description: `${params.isRejectOrSample ? '[Reject/Sampel] ' : ''}${poNo} - ${vendor.name}: ${params.description}`,
       lines: [
         makeLine(debitCode, totalAmount, 0, params.description),
-        makeLine(creditCode, 0, totalAmount, params.isPaidNow ? `Bayar via ${channel.name}` : `Utang ${vendor.name}`),
+        makeLine(
+          creditCode,
+          0,
+          totalAmount,
+          params.isPaidNow ? `Bayar via ${channel.name}` : `Utang ${vendor.name}`
+        ),
       ],
-      createdBy: currentUser.uid,
+      createdBy: u.uid,
     });
 
     const newPo: PurchaseOrder = {
@@ -570,6 +788,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const recordArApPayment: ErpContextValue['recordArApPayment'] = (params) => {
+    const u = assertAuthenticated();
     assertPeriodOpen();
     const channel = state.paymentChannels.find((c) => c.id === params.paymentChannelId);
     if (!channel) throw new Error('Kanal pembayaran tidak ditemukan.');
@@ -593,7 +812,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           makeLine(channel.coaAccountCode, params.amount, 0, `Masuk ${channel.name}`),
           makeLine('1103', 0, params.amount, `Pelunasan ${so.orderNo}`),
         ],
-        createdBy: currentUser.uid,
+        createdBy: u.uid,
       });
 
       const newPaid = so.paidAmount + params.amount;
@@ -639,7 +858,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           makeLine('2101', params.amount, 0, `Pelunasan ${po.poNo}`),
           makeLine(channel.coaAccountCode, 0, params.amount, `Keluar ${channel.name}`),
         ],
-        createdBy: currentUser.uid,
+        createdBy: u.uid,
       });
 
       const newPaid = po.paidAmount + params.amount;
@@ -671,14 +890,18 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addBankMutation = (mut: Omit<BankMutation, 'id' | 'status'>) => {
+    assertAuthenticated();
     const newMut: BankMutation = { ...mut, id: generateId('mut'), status: 'unmatched' };
     setState((prev) => ({ ...prev, bankMutations: [newMut, ...prev.bankMutations] }));
   };
 
   const reconcileMutation = (mutationId: string) => {
+    const u = assertAuthenticated();
     assertPeriodOpen();
     const mut = state.bankMutations.find((m) => m.id === mutationId);
-    if (!mut || mut.status === 'matched') throw new Error('Mutasi tidak ditemukan atau sudah direkonsiliasi.');
+    if (!mut || mut.status === 'matched') {
+      throw new Error('Mutasi tidak ditemukan atau sudah direkonsiliasi.');
+    }
 
     const lines: JournalLine[] = [];
     const totalGross = Math.abs(mut.amount) + mut.adminFee + mut.shippingAdjustment;
@@ -691,10 +914,11 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (mut.adminFee > 0) lines.push(makeLine('6103', mut.adminFee, 0, `Biaya admin ${mut.channelName}`));
       if (mut.shippingAdjustment > 0) lines.push(makeLine('6104', mut.shippingAdjustment, 0, 'Potongan ongkir'));
       if (mut.adminFee + mut.shippingAdjustment > 0) {
-        lines.push(makeLine('1102', 0, mut.adminFee + mut.shippingAdjustment, `Potongan settlement ${mut.channelName}`));
+        lines.push(
+          makeLine('1102', 0, mut.adminFee + mut.shippingAdjustment, `Potongan settlement ${mut.channelName}`)
+        );
       }
       if (lines.length === 0) {
-        // Pure match without fee discrepancy
         lines.push(makeLine('1102', Math.abs(mut.amount), 0, `Konfirmasi mutasi ${mut.channelName}`));
         lines.push(makeLine('1102', 0, Math.abs(mut.amount), 'Kliring mutasi bank'));
       }
@@ -709,7 +933,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       sourceId: mut.id,
       description: `Rekonsiliasi ${mut.channelName}: ${mut.description} (Total Rp${totalGross.toLocaleString('id-ID')})`,
       lines,
-      createdBy: currentUser.uid,
+      createdBy: u.uid,
     });
 
     setState((prev) => ({
@@ -722,6 +946,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const createProductionBatch: ErpContextValue['createProductionBatch'] = (params) => {
+    const u = assertAuthenticated();
     assertPeriodOpen();
     let prod: Product | undefined;
     let variant: Product['variants'][number] | undefined;
@@ -765,7 +990,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       sourceId: batchId,
       description: `Produksi Batch ${batchCode} - ${prod.name} (${variant.colorMotif})`,
       lines,
-      createdBy: currentUser.uid,
+      createdBy: u.uid,
     });
 
     const newBatch: ProductionBatch = {
@@ -833,6 +1058,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const createStockOpnameDraft = (opnameDate: string, actualMap: Record<string, number>) => {
+    const u = assertAuthenticated();
     assertPeriodOpen();
     const items: StockOpname['items'] = [];
     for (const p of state.products) {
@@ -861,13 +1087,14 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       status: 'draft',
       items,
       totalDiffValue,
-      createdBy: currentUser.uid,
+      createdBy: u.uid,
     };
     setState((prev) => ({ ...prev, stockOpnames: [opname, ...prev.stockOpnames] }));
   };
 
   const approveStockOpname = (opnameId: string) => {
-    assertOwner('menyetujui stok opname');
+    assertOwnerOrSuper('menyetujui stok opname');
+    const u = assertAuthenticated();
     assertPeriodOpen();
     const opname = state.stockOpnames.find((o) => o.id === opnameId);
     if (!opname || opname.status === 'approved') {
@@ -900,7 +1127,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         description: `Jurnal Penyesuaian Stok Opname ${opname.opnameNo}`,
         lines,
         createdBy: opname.createdBy,
-        approvedBy: currentUser.uid,
+        approvedBy: u.uid,
       });
       journalId = newEntry.id;
     }
@@ -935,7 +1162,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ],
       stockOpnames: prev.stockOpnames.map((o) =>
         o.id === opname.id
-          ? { ...o, status: 'approved', approvedBy: currentUser.uid, journalEntryId: journalId }
+          ? { ...o, status: 'approved', approvedBy: u.uid, journalEntryId: journalId }
           : o
       ),
       journalEntries: newEntry ? [newEntry, ...prev.journalEntries] : prev.journalEntries,
@@ -943,7 +1170,8 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addFixedAsset: ErpContextValue['addFixedAsset'] = (asset) => {
-    assertOwner('menambah aset tetap');
+    assertOwnerOrSuper('menambah aset tetap');
+    const u = assertAuthenticated();
     assertPeriodOpen();
     const monthlyDepreciation = Math.round(
       (asset.acquisitionCost - asset.salvageValue) / Math.max(1, asset.usefulLifeMonths)
@@ -967,7 +1195,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         makeLine('1201', asset.acquisitionCost, 0, asset.name),
         makeLine('1102', 0, asset.acquisitionCost, 'Pembelian aset tetap'),
       ],
-      createdBy: currentUser.uid,
+      createdBy: u.uid,
     });
     setState((prev) => ({
       ...prev,
@@ -977,7 +1205,8 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const runMonthlyDepreciation = () => {
-    assertOwner('menjalankan penyusutan aset');
+    assertOwnerOrSuper('menjalankan penyusutan aset');
+    const u = assertAuthenticated();
     assertPeriodOpen();
     const alreadyRun = state.depreciationLogs.some((l) => l.periodCode === activePeriod.periodCode);
     if (alreadyRun) {
@@ -999,8 +1228,8 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         makeLine('6105', totalDep, 0, `Beban penyusutan ${activeAssets.length} aset`),
         makeLine('1202', 0, totalDep, 'Akumulasi penyusutan bulan berjalan'),
       ],
-      createdBy: currentUser.uid,
-      approvedBy: currentUser.uid,
+      createdBy: u.uid,
+      approvedBy: u.uid,
     });
 
     const newLogs = activeAssets.map((a) => ({
@@ -1026,9 +1255,10 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const postManualJournal: ErpContextValue['postManualJournal'] = (params) => {
+    const u = assertAuthenticated();
     assertPeriodOpen();
     if (params.entryType !== 'standard') {
-      assertOwner('membuat jurnal penyesuaian/khusus');
+      assertOwnerOrSuper('membuat jurnal penyesuaian/khusus');
     }
     const newEntry = buildJournalEntry({
       entryNo: nextEntryNo(),
@@ -1038,8 +1268,8 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       sourceType: 'manual',
       description: params.description,
       lines: params.lines,
-      createdBy: currentUser.uid,
-      approvedBy: currentUser.role === 'owner' ? currentUser.uid : undefined,
+      createdBy: u.uid,
+      approvedBy: isOwnerOrSuper ? u.uid : undefined,
     });
     setState((prev) => ({
       ...prev,
@@ -1048,19 +1278,20 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const closeActivePeriod = () => {
-    assertOwner('menutup buku bulanan');
+    assertOwnerOrSuper('menutup buku bulanan');
+    const u = assertAuthenticated();
     setState((prev) => ({
       ...prev,
       periods: prev.periods.map((p, idx) =>
         idx === 0
-          ? { ...p, status: 'closed', closedBy: currentUser.fullName, closedAt: new Date().toISOString() }
+          ? { ...p, status: 'closed', closedBy: u.fullName, closedAt: new Date().toISOString() }
           : p
       ),
     }));
   };
 
   const reopenActivePeriod = () => {
-    assertOwner('membuka kembali periode akuntansi');
+    assertOwnerOrSuper('membuka kembali periode akuntansi');
     setState((prev) => ({
       ...prev,
       periods: prev.periods.map((p, idx) =>
@@ -1069,23 +1300,25 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }));
   };
 
-  // Unused imports guard for optional Firestore transaction helpers
-  void getDocs;
-  void collection;
-  void runTransaction;
-
   return (
     <ErpContext.Provider
       value={{
         state,
         currentUser,
+        authLoading,
         isFirebaseMode: isFirebaseConfigured,
+        isOwnerOrSuper,
+        isSuperUser,
+        usersList,
         activePeriod,
         isPeriodClosed,
-        switchDemoRole,
-        loginFirebase,
-        logoutFirebase,
-        resetDemoData,
+        login,
+        logout,
+        createUser,
+        toggleUserActive,
+        updateUserRole,
+        clearAllData,
+        loadSimulationData,
         addAccount,
         addProduct,
         addContact,

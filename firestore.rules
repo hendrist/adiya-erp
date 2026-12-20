@@ -10,7 +10,7 @@ rules_version = '2';
 //   - uid: string (required, immutable, == uid, 1..128 chars)
 //   - email: string (required, valid email, <= 254 chars)
 //   - fullName: string (required, 1..100 chars)
-//   - role: string (required, 'owner' | 'staff')
+//   - role: string (required, 'super_user' | 'owner' | 'staff')
 //   - isActive: bool (required)
 //   - createdAt: string (required, immutable, 1..50 chars)
 //
@@ -258,12 +258,16 @@ service cloud.firestore {
         userDoc().isActive == true;
     }
 
-    function isOwner() {
-      return isActiveUser() && userDoc().role == 'owner';
+    function isSuperUser() {
+      return isActiveUser() && userDoc().role == 'super_user';
+    }
+
+    function isOwnerOrSuper() {
+      return isActiveUser() && userDoc().role in ['owner', 'super_user'];
     }
 
     function isStaffOrOwner() {
-      return isActiveUser() && (userDoc().role == 'owner' || userDoc().role == 'staff');
+      return isActiveUser() && userDoc().role in ['super_user', 'owner', 'staff'];
     }
 
     function isPeriodOpen(periodCode) {
@@ -328,7 +332,7 @@ service cloud.firestore {
         isValidString(data.uid, 1, 128) &&
         isValidEmail(data.email) &&
         isValidString(data.fullName, 1, 100) &&
-        data.role in ['owner', 'staff'] &&
+        data.role in ['super_user', 'owner', 'staff'] &&
         data.isActive is bool &&
         isValidString(data.createdAt, 1, 50);
     }
@@ -571,14 +575,14 @@ service cloud.firestore {
     // ===============================================================
 
     match /users/{uid} {
-      allow read: if isSignedIn() && (request.auth.uid == uid || isOwner());
-      allow create: if (isOwner() ||
+      allow read: if isSignedIn() && (request.auth.uid == uid || isOwnerOrSuper());
+      allow create: if (isSuperUser() ||
         (isSignedIn() &&
          request.auth.uid == uid &&
          request.resource.data.role == 'staff' &&
          request.resource.data.isActive == true)) &&
         isValidUser(request.resource.data, uid);
-      allow update: if isOwner() &&
+      allow update: if isSuperUser() &&
         isValidUser(request.resource.data, uid) &&
         areImmutableFieldsUnchanged(['uid', 'createdAt']);
       allow delete: if false;
@@ -586,8 +590,8 @@ service cloud.firestore {
 
     match /accounting_periods/{periodCode} {
       allow read: if isStaffOrOwner();
-      allow create: if isOwner() && isValidAccountingPeriod(request.resource.data, periodCode);
-      allow update: if isOwner() &&
+      allow create: if isOwnerOrSuper() && isValidAccountingPeriod(request.resource.data, periodCode);
+      allow update: if isOwnerOrSuper() &&
         isValidAccountingPeriod(request.resource.data, periodCode) &&
         areImmutableFieldsUnchanged(['periodCode', 'startDate', 'endDate']);
       allow delete: if false;
@@ -595,11 +599,11 @@ service cloud.firestore {
 
     match /accounts/{accountId} {
       allow read: if isStaffOrOwner();
-      allow create: if isOwner() && isValidAccount(request.resource.data);
-      allow update: if isOwner() &&
+      allow create: if isOwnerOrSuper() && isValidAccount(request.resource.data);
+      allow update: if isOwnerOrSuper() &&
         isValidAccount(request.resource.data) &&
         areImmutableFieldsUnchanged(['id', 'isSystem']);
-      allow delete: if isOwner() && resource.data.isSystem == false;
+      allow delete: if isOwnerOrSuper() && resource.data.isSystem == false;
     }
 
     match /payment_channels/{channelId} {
@@ -608,7 +612,7 @@ service cloud.firestore {
       allow update: if isStaffOrOwner() &&
         isValidPaymentChannel(request.resource.data) &&
         areImmutableFieldsUnchanged(['id']);
-      allow delete: if isOwner();
+      allow delete: if isOwnerOrSuper();
     }
 
     match /products/{productId} {
@@ -617,7 +621,7 @@ service cloud.firestore {
       allow update: if isStaffOrOwner() &&
         isValidProduct(request.resource.data) &&
         areImmutableFieldsUnchanged(['id']);
-      allow delete: if isOwner();
+      allow delete: if isOwnerOrSuper();
     }
 
     match /contacts/{contactId} {
@@ -626,7 +630,7 @@ service cloud.firestore {
       allow update: if isStaffOrOwner() &&
         isValidContact(request.resource.data) &&
         areImmutableFieldsUnchanged(['id']);
-      allow delete: if isOwner();
+      allow delete: if isOwnerOrSuper();
     }
 
     match /journal_entries/{entryId} {
@@ -638,7 +642,7 @@ service cloud.firestore {
         request.resource.data.totalDebit > 0 &&
         request.resource.data.totalDebit == request.resource.data.totalCredit &&
         isPeriodOpen(request.resource.data.periodCode) &&
-        ((request.resource.data.entryType == 'standard') || isOwner());
+        ((request.resource.data.entryType == 'standard') || isOwnerOrSuper());
       allow update, delete: if false;
     }
 
@@ -648,7 +652,7 @@ service cloud.firestore {
       allow update: if isStaffOrOwner() &&
         isValidSalesOrder(request.resource.data) &&
         areImmutableFieldsUnchanged(['id', 'orderNo']);
-      allow delete: if isOwner();
+      allow delete: if isOwnerOrSuper();
     }
 
     match /purchase_orders/{poId} {
@@ -657,7 +661,7 @@ service cloud.firestore {
       allow update: if isStaffOrOwner() &&
         isValidPurchaseOrder(request.resource.data) &&
         areImmutableFieldsUnchanged(['id', 'poNo']);
-      allow delete: if isOwner();
+      allow delete: if isOwnerOrSuper();
     }
 
     match /ar_ap_payments/{paymentId} {
@@ -666,7 +670,7 @@ service cloud.firestore {
       allow update: if isStaffOrOwner() &&
         isValidArApPayment(request.resource.data) &&
         areImmutableFieldsUnchanged(['id', 'paymentNo']);
-      allow delete: if isOwner();
+      allow delete: if isOwnerOrSuper();
     }
 
     match /bank_mutations/{mutationId} {
@@ -675,7 +679,7 @@ service cloud.firestore {
       allow update: if isStaffOrOwner() &&
         isValidBankMutation(request.resource.data) &&
         areImmutableFieldsUnchanged(['id']);
-      allow delete: if isOwner();
+      allow delete: if isOwnerOrSuper();
     }
 
     match /production_batches/{batchId} {
@@ -684,7 +688,7 @@ service cloud.firestore {
       allow update: if isStaffOrOwner() &&
         isValidProductionBatch(request.resource.data) &&
         areImmutableFieldsUnchanged(['id', 'batchCode']);
-      allow delete: if isOwner();
+      allow delete: if isOwnerOrSuper();
     }
 
     match /stock_movements/{movementId} {
@@ -693,7 +697,7 @@ service cloud.firestore {
       allow update: if isStaffOrOwner() &&
         isValidStockMovement(request.resource.data) &&
         areImmutableFieldsUnchanged(['id']);
-      allow delete: if isOwner();
+      allow delete: if isOwnerOrSuper();
     }
 
     match /stock_opnames/{opnameId} {
@@ -702,32 +706,32 @@ service cloud.firestore {
         isValidStockOpname(request.resource.data) &&
         request.resource.data.status == 'draft' &&
         isPeriodOpen(request.resource.data.periodCode);
-      allow update: if (isOwner() ||
+      allow update: if (isOwnerOrSuper() ||
         (isStaffOrOwner() &&
          resource.data.status == 'draft' &&
          request.resource.data.status == 'draft' &&
          isPeriodOpen(request.resource.data.periodCode))) &&
         isValidStockOpname(request.resource.data) &&
         areImmutableFieldsUnchanged(['id', 'opnameNo', 'createdBy']);
-      allow delete: if isOwner() && resource.data.status == 'draft';
+      allow delete: if isOwnerOrSuper() && resource.data.status == 'draft';
     }
 
     match /fixed_assets/{assetId} {
       allow read: if isStaffOrOwner();
-      allow create: if isOwner() && isValidFixedAsset(request.resource.data);
-      allow update: if isOwner() &&
+      allow create: if isOwnerOrSuper() && isValidFixedAsset(request.resource.data);
+      allow update: if isOwnerOrSuper() &&
         isValidFixedAsset(request.resource.data) &&
         areImmutableFieldsUnchanged(['id', 'assetCode']);
-      allow delete: if isOwner();
+      allow delete: if isOwnerOrSuper();
     }
 
     match /asset_depreciation_logs/{logId} {
       allow read: if isStaffOrOwner();
-      allow create: if isOwner() && isValidAssetDepreciationLog(request.resource.data);
-      allow update: if isOwner() &&
+      allow create: if isOwnerOrSuper() && isValidAssetDepreciationLog(request.resource.data);
+      allow update: if isOwnerOrSuper() &&
         isValidAssetDepreciationLog(request.resource.data) &&
         areImmutableFieldsUnchanged(['id', 'assetId', 'periodCode', 'journalEntryId', 'createdAt']);
-      allow delete: if isOwner();
+      allow delete: if isOwnerOrSuper();
     }
   }
 }

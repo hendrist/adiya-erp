@@ -7,7 +7,7 @@ import { Badge, Card } from '@/components/ui/Common';
 export const InventoryPage: React.FC = () => {
   const {
     state,
-    currentUser,
+    isOwnerOrSuper,
     isPeriodClosed,
     createProductionBatch,
     createStockOpnameDraft,
@@ -368,7 +368,7 @@ export const InventoryPage: React.FC = () => {
                     <div className="text-xs text-slate-700">
                       Total Selisih Nilai: <strong>{formatIDR(op.totalDiffValue)}</strong>
                     </div>
-                    {op.status === 'draft' && currentUser.role === 'owner' && (
+                    {op.status === 'draft' && isOwnerOrSuper && (
                       <button
                         onClick={() => handleApproveOpname(op.id)}
                         disabled={isPeriodClosed}

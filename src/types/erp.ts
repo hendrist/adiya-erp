@@ -1,4 +1,4 @@
-export type UserRole = 'owner' | 'staff';
+export type UserRole = 'super_user' | 'owner' | 'staff';
 
 export interface UserProfile {
   uid: string;
@@ -7,6 +7,10 @@ export interface UserProfile {
   role: UserRole;
   isActive: boolean;
   createdAt: string;
+}
+
+export interface LocalAuthUser extends UserProfile {
+  password: string;
 }
 
 export type PeriodStatus = 'open' | 'closed';

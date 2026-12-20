@@ -66,6 +66,43 @@ const line = (code: string, debit: number, credit: number, memo?: string) => {
   return { accountId: a.id, accountCode: a.code, accountName: a.name, debit, credit, memo };
 };
 
+export function createEmptyState(): ErpDatabaseState {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const periodCode = `${year}-${month}`;
+  const lastDay = new Date(year, now.getMonth() + 1, 0).getDate();
+  const monthLabel = new Intl.DateTimeFormat('id-ID', { month: 'long', year: 'numeric' }).format(now);
+
+  return {
+    periods: [
+      {
+        periodCode,
+        label: monthLabel,
+        startDate: `${periodCode}-01`,
+        endDate: `${periodCode}-${String(lastDay).padStart(2, '0')}`,
+        status: 'open',
+      },
+    ],
+    accounts: DEFAULT_ACCOUNTS,
+    paymentChannels: [
+      { id: 'ch_cash', name: 'Kas Tunai Toko', type: 'cash', accountNumber: '-', coaAccountCode: '1101', isActive: true },
+    ],
+    products: [],
+    contacts: [],
+    journalEntries: [],
+    salesOrders: [],
+    purchaseOrders: [],
+    arApPayments: [],
+    bankMutations: [],
+    productionBatches: [],
+    stockMovements: [],
+    stockOpnames: [],
+    fixedAssets: [],
+    depreciationLogs: [],
+  };
+}
+
 export function createInitialSeedState(): ErpDatabaseState {
   const periodCode = '2026-12';
 

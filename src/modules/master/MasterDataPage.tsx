@@ -8,7 +8,7 @@ import type { AccountCategory, ContactTier, ContactType, PaymentChannelType, Pro
 type MasterTab = 'sku' | 'coa' | 'contacts' | 'channels';
 
 export const MasterDataPage: React.FC = () => {
-  const { state, currentUser, addAccount, addProduct, addContact, addPaymentChannel } = useErp();
+  const { state, isOwnerOrSuper, addAccount, addProduct, addContact, addPaymentChannel } = useErp();
   const [tab, setTab] = useState<MasterTab>('sku');
   const [error, setError] = useState('');
 
@@ -302,7 +302,7 @@ export const MasterDataPage: React.FC = () => {
           </Card>
 
           <Card title="Tambah Akun CoA" subtitle="Khusus Owner">
-            {currentUser.role !== 'owner' ? (
+            {!isOwnerOrSuper ? (
               <p className="text-xs text-amber-700 bg-amber-50 p-3 rounded-lg">
                 Hanya Owner yang dapat menambah atau mengubah Chart of Accounts.
               </p>
