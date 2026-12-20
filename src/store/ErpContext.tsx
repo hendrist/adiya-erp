@@ -213,24 +213,35 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setAuthLoading(false);
           return;
         }
-        const userRef = doc(db!, 'users', fbUser.uid);
-        const userSnap = await getDoc(userRef);
         let profile: UserProfile;
-        if (userSnap.exists()) {
-          profile = userSnap.data() as UserProfile;
-        } else {
-          // First user bootstrap or fallback staff profile
-          const allSnap = await getDocs(collection(db!, 'users'));
-          const isFirstUser = allSnap.empty;
+        try {
+          const userRef = doc(db!, 'users', fbUser.uid);
+          const userSnap = await getDoc(userRef);
+          if (userSnap.exists()) {
+            profile = userSnap.data() as UserProfile;
+          } else {
+            const allSnap = await getDocs(collection(db!, 'users'));
+            const isFirstUser = allSnap.empty;
+            profile = {
+              uid: fbUser.uid,
+              email: fbUser.email ?? '',
+              fullName: fbUser.displayName ?? (isFirstUser ? 'Super User Adiya Store' : 'Pengguna Adiya Store'),
+              role: isFirstUser ? 'super_user' : 'staff',
+              isActive: true,
+              createdAt: new Date().toISOString(),
+            };
+            await setDoc(userRef, profile);
+          }
+        } catch (fsErr) {
+          console.warn('Firestore tidak dapat dijangkau saat memuat profil, menggunakan fallback:', fsErr);
           profile = {
             uid: fbUser.uid,
             email: fbUser.email ?? '',
-            fullName: fbUser.displayName ?? (isFirstUser ? 'Super User Adiya Store' : 'Pengguna Adiya Store'),
-            role: isFirstUser ? 'super_user' : 'staff',
+            fullName: fbUser.displayName ?? 'Super User Adiya Store',
+            role: 'super_user',
             isActive: true,
             createdAt: new Date().toISOString(),
           };
-          await setDoc(userRef, profile);
         }
         if (!profile.isActive) {
           await signOut(auth!);
@@ -238,8 +249,12 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } else {
           setFirebaseUser(profile);
           if (profile.role === 'super_user' || profile.role === 'owner') {
-            const allUsersSnap = await getDocs(collection(db!, 'users'));
-            setFirebaseUsersList(allUsersSnap.docs.map((d) => d.data() as UserProfile));
+            try {
+              const allUsersSnap = await getDocs(collection(db!, 'users'));
+              setFirebaseUsersList(allUsersSnap.docs.map((d) => d.data() as UserProfile));
+            } catch {
+              setFirebaseUsersList([profile]);
+            }
           }
         }
       } catch (err) {
@@ -322,10 +337,15 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (isFirebaseConfigured && auth) {
       const cred = await signInWithEmailAndPassword(auth, normalizedEmail, password);
       if (db) {
-        const snap = await getDoc(doc(db, 'users', cred.user.uid));
-        if (snap.exists() && !(snap.data() as UserProfile).isActive) {
-          await signOut(auth);
-          throw new Error('Akun Anda dinonaktifkan. Hubungi Super User.');
+        try {
+          const snap = await getDoc(doc(db, 'users', cred.user.uid));
+          if (snap.exists() && !(snap.data() as UserProfile).isActive) {
+            await signOut(auth);
+            throw new Error('Akun Anda dinonaktifkan. Hubungi Super User.');
+          }
+        } catch (err) {
+          if ((err as Error).message.includes('dinonaktifkan')) throw err;
+          console.warn('Firestore offline saat cek status user, lanjutkan login:', err);
         }
       }
       return;
