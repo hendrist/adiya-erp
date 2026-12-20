@@ -19,7 +19,11 @@ export const LoginPage: React.FC = () => {
       await login(email, password);
     } catch (err) {
       const msg = (err as Error).message;
-      if (msg.includes('auth/invalid-credential') || msg.includes('auth/wrong-password')) {
+      if (msg.includes('auth/api-key-not-valid')) {
+        setError(
+          'API Key Firebase tidak valid. Periksa VITE_FIREBASE_API_KEY di GitHub Secrets (harus berawalan AIza... dari Firebase Console).'
+        );
+      } else if (msg.includes('auth/invalid-credential') || msg.includes('auth/wrong-password')) {
         setError('Email atau kata sandi tidak sesuai.');
       } else if (msg.includes('auth/user-not-found')) {
         setError('Akun tidak ditemukan.');
